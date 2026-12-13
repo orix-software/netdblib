@@ -1,11 +1,11 @@
-# netdb-lib
+# netdblib
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
-[![Version: 2027.1](https://img.shields.io/badge/version-2027.1-brightgreen.svg)](VERSION)
+[![Version: 2027.2](https://img.shields.io/badge/version-2027.2-brightgreen.svg)](VERSION)
 
 **Network Database Library for Orix**
 
-`netdb-lib` is a network database operations library for the **Orix** operating system, specifically designed for **6502-based computers** like the Telestrat. It provides DNS resolution functionality, allowing programs to resolve hostnames to IP addresses.
+`netdblib` is a network database operations library for the **Orix** operating system, specifically designed for **6502-based computers** like the Telestrat. It provides DNS resolution functionality, allowing programs to resolve hostnames to IP addresses.
 
 ## Overview
 
@@ -29,7 +29,7 @@ This library implements standard network database functions in **6502 assembly**
 
 ## Requirements
 
-- **Orix OS** (Minimum version: 2024.1)
+- **Orix OS** (Minimum version: 2027.1)
 - **6502 CPU** (Telestrat compatible)
 - **Socket Library** (from orix-software ecosystem)
 - **CH395 Library** (for network interface access)
@@ -241,7 +241,14 @@ make
 
 ## Version History
 
-- **2027.1** (Current) - gethostbyname uses the kernel sockets (socket.mac) and decodes DNS name compression
+- **2027.2** (Current) - gethostbyname works from a ROM :
+  - everything modified during a call is in a context allocated with XMALLOC (about 650 bytes : query, answer, socket, lengths, results) and in 10 bytes of zero page (segment ZEROPAGE) : nothing is written into the code of the library
+  - new `gethostbyname_r` : same as `gethostbyname`, but the results (IP, DNS server used, name of the A record) are written into a buffer of `NETDB_RESULT_SIZE` bytes given in RESB (layout in netdb.inc), or only the IP in the registers if RESB = 0. Use it from a ROM
+  - `gethostbyname` keeps its static results (`netdb_h_addr`, `netdb_dns_used`, `netdb_h_name`) for the binaries
+  - the ID of each query comes from the VIA timers
+  - on error, the result gets the DNS server used, the IP 0.0.0.0 and an empty name
+  - bpm.tml : `rom_compatible = "True"`. A ROM must set `__ZPSTART__` (rom.cfg) to a free zero page area for the 10 bytes of the segment ZEROPAGE
+- **2027.1** - gethostbyname uses the kernel sockets (socket.mac) and decodes DNS name compression
 - **2026.4** - Updated for Orix 2024.4 compatibility
 - **2024.4** - Initial stable release
 - See [VERSION](VERSION) file for current version
