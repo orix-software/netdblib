@@ -10,17 +10,26 @@
 
 .macpack longbranch
 
+; ROM compatibility : gethostbyname never writes into its own code/data. Everything that is
+; modified during a call is in a context allocated with XMALLOC (netdb_ctx), or in a few bytes
+; of zero page (segment ZEROPAGE). The only static data written are the results of gethostbyname
+; (netdb_h_addr, netdb_dns_used, netdb_h_name) : from a ROM, use gethostbyname_r, which writes
+; the results into a buffer given by the caller.
+
 DNS_HEADER_LENGTH   = 12
-DNS_MAX_NAME_LENGTH = 42   ; query2 can hold a QNAME of 42 + 2 bytes
-DNS_BUFFER_SIZE     = 512  ; Receive buffer (malloc) : max size of a DNS answer over UDP
+DNS_MAX_NAME_LENGTH = 42   ; The QNAME of a name of 42 chars is 44 bytes
+DNS_BUFFER_SIZE     = 512  ; Receive buffer : max size of a DNS answer over UDP
 DNS_TYPE_A          = 1
 DNS_CLASS_IN        = 1
 DNS_RCODE_SERVFAIL  = 2
 DNS_RCODE_NXDOMAIN  = 3
 DNS_PORT            = 53
 DNS_MAX_JUMPS       = 16   ; Max compression pointers followed while decoding a name
-NETDB_H_NAME_SIZE   = 64   ; 63 chars + 0
+DNS_QUERY_SIZE      = DNS_HEADER_LENGTH + DNS_MAX_NAME_LENGTH + 2 + 4 ; Header, QNAME, QTYPE, QCLASS
 RECV_OK             = 0    ; EOK returned in A by RECV
+
+VIA_T1CL            = $0304 ; VIA timers : used to build the ID of the query
+VIA_T2CL            = $0308
 
 ; Kernel call KERNEL_GET_NETWORK_INFO (XBANK, see kernel src/include/network.inc)
 ; Returns in A/Y a buffer (XMALLOC, to free with XFREE) : ip (4), gateway (4), netmask (4), dns1 (4), dns2 (4)
@@ -29,7 +38,24 @@ KERNEL_NETWORK_INFO_OK    = $00
 NETWORK_INFO_DNS1         = 12 ; Offset of DNS 1 in the buffer
 NETWORK_INFO_DNS2         = 16 ; Offset of DNS 2 in the buffer
 
+; Context allocated by gethostbyname (one XMALLOC, freed before returning)
+; The first NETDB_RESULT_SIZE bytes have the layout of the result (netdb.inc), they are copied
+; into the result buffer at the end of the call.
+CTX_ADDR            = NETDB_RESULT_ADDR      ; 4 bytes : IP found
+CTX_DNS             = NETDB_RESULT_DNS       ; 4 bytes : DNS server used
+CTX_NAME            = NETDB_RESULT_NAME      ; NETDB_H_NAME_SIZE bytes : name of the A record
+CTX_SOCKET          = NETDB_RESULT_SIZE      ; 1 byte  : socket id
+CTX_QUERY_LENGTH    = CTX_SOCKET + 1         ; 2 bytes
+CTX_RECV_LENGTH     = CTX_QUERY_LENGTH + 2   ; 2 bytes
+CTX_RESULT_PTR      = CTX_RECV_LENGTH + 2    ; 2 bytes : where the result is copied
+CTX_QUERY           = CTX_RESULT_PTR + 2     ; DNS_QUERY_SIZE bytes : query sent
+CTX_BUFFER          = CTX_QUERY + DNS_QUERY_SIZE ; DNS_BUFFER_SIZE bytes : answer received
+CTX_SIZE            = CTX_BUFFER + DNS_BUFFER_SIZE
+
+.assert CTX_QUERY + DNS_QUERY_SIZE <= 256, error, "netdb : the query must be reachable with (netdb_ctx),y"
+
 .export gethostbyname
+.export gethostbyname_r
 .export dns1
 .export netdb_dns_used
 .export netdb_h_name
@@ -40,8 +66,17 @@ dns_ptr  := RES  ; Current position in the received packet
 dns_end  := RESB ; First byte after the received packet
 name_ptr := TR2  ; Read position while decoding a name (TR2 and TR3)
 
+.pushseg
+.zeropage
+netdb_ctx:      .res 2 ; Ptr to the context (XMALLOC)
+qdcount:        .res 2
+ancount:        .res 2
+rdlength:       .res 2
+record_name:    .res 2
+.popseg
+
 .proc gethostbyname
-    ;;@brief Resolve a host name into an IPv4 address with a DNS query (UDP, port 53), with the kernel sockets (socket.mac).
+    ;;@brief Resolve a host name into an IPv4 address with a DNS query (UDP, port 53), with the kernel sockets. The results are stored into netdb_h_addr, netdb_dns_used and netdb_h_name.
     ;;@inputA Low byte of the ptr to the name to resolve (null terminated string)
     ;;@inputX High byte of the ptr to the name to resolve
     ;;@modifyMEM_RES
@@ -51,6 +86,9 @@ name_ptr := TR2  ; Read position while decoding a name (TR2 and TR3)
     ;;@modifyMEM_TR2
     ;;@modifyMEM_TR3
     ;;@modifyMEM_TR4
+    ;;@modifyMEM_TR5
+    ;;@modifyMEM_TR6
+    ;;@modifyMEM_TR7
     ;;@returnsA First byte of the IP, or 0 if an error occurred
     ;;@returnsY Second byte of the IP
     ;;@returnsX Third byte of the IP, or the error code if A = 0
@@ -58,6 +96,42 @@ name_ptr := TR2  ; Read position while decoding a name (TR2 and TR3)
     ;;@returnsMEM_TR1 Fourth byte of the IP
     ;;@note The 4 bytes of the IP are also in netdb_h_addr (network order). netdb_h_name contains the name of the A record (canonical name, after the CNAME), decoded with the DNS name compression (RFC 1035 4.1.4).
     ;;@note DNS server : dns1 (4 bytes, network order) if a program wrote an IP there, else the DNS 1 (or DNS 2) given by the DHCP, read in the kernel (KERNEL_GET_NETWORK_INFO), else 8.8.8.8. The server used is in netdb_dns_used.
+    ;;@note From a ROM, netdb_h_addr, netdb_dns_used and netdb_h_name can't be written : use gethostbyname_r.
+    ;;@note The network must be started (netchk) before the call.
+    ;;@failure A = 0 and X contains NETDB_xxx (netdb.inc) or a socket error (socket.inc)
+
+    pha
+    lda     #<netdb_h_addr ; Static result : netdb_h_addr, netdb_dns_used, netdb_h_name
+    sta     RESB
+    lda     #>netdb_h_addr
+    sta     RESB + 1
+    pla
+    jmp     gethostbyname_r
+.endproc
+
+.proc gethostbyname_r
+    ;;@brief Resolve a host name into an IPv4 address with a DNS query (UDP, port 53), with the kernel sockets. The results are written into a buffer given by the caller : this function can be used from a ROM.
+    ;;@inputA Low byte of the ptr to the name to resolve (null terminated string)
+    ;;@inputX High byte of the ptr to the name to resolve
+    ;;@inputMEM_RESB Ptr to the result buffer (NETDB_RESULT_SIZE bytes, see netdb.inc) : IP (NETDB_RESULT_ADDR), DNS server used (NETDB_RESULT_DNS), name of the A record (NETDB_RESULT_NAME). 0 (NULL) : no result buffer, only the IP in the registers
+    ;;@modifyMEM_RES
+    ;;@modifyMEM_RESB
+    ;;@modifyMEM_TR0
+    ;;@modifyMEM_TR1
+    ;;@modifyMEM_TR2
+    ;;@modifyMEM_TR3
+    ;;@modifyMEM_TR4
+    ;;@modifyMEM_TR5
+    ;;@modifyMEM_TR6
+    ;;@modifyMEM_TR7
+    ;;@returnsA First byte of the IP, or 0 if an error occurred
+    ;;@returnsY Second byte of the IP
+    ;;@returnsX Third byte of the IP, or the error code if A = 0
+    ;;@returnsMEM_TR0 Third byte of the IP
+    ;;@returnsMEM_TR1 Fourth byte of the IP
+    ;;@note The result buffer is written when the DNS server is chosen (even if the query fails after) : on error, the IP is 0.0.0.0 and the name is empty. It's not written if the name is invalid or if XMALLOC fails.
+    ;;@note DNS server : dns1 if it's not 0.0.0.0, else the DNS 1 (or DNS 2) of the kernel (DHCP), else 8.8.8.8.
+    ;;@note Uses a context of about 650 bytes allocated with XMALLOC during the call, and 10 bytes of zero page (segment ZEROPAGE).
     ;;@note The network must be started (netchk) before the call.
     ;;@failure A = 0 and X contains NETDB_xxx (netdb.inc) or a socket error (socket.inc)
 
@@ -83,19 +157,88 @@ check_empty_name:
     cpy     #$00
     beq     name_error
 
-    ; Build QNAME into query2 : "www.oric.org" -> 3,"www",4,"oric",3,"org",0
-    lda     #<query2
-    sta     RESB
+    ; Keep the name and the result ptr : XMALLOC can modify RES and RESB
+    lda     RES
+    pha
+    lda     RES + 1
+    pha
+    lda     RESB
+    pha
+    lda     RESB + 1
+    pha
 
-    lda     #>query2
+    malloc  #CTX_SIZE
+    sta     netdb_ctx
+    sty     netdb_ctx + 1
+    ora     netdb_ctx + 1
+    bne     malloc_ok
+
+    pla
+    pla
+    pla
+    pla
+    ldx     #NETDB_NO_MEMORY
+    lda     #$00
+    rts
+
+malloc_ok:
+    ; Result ptr into the context
+    ldy     #CTX_RESULT_PTR + 1
+    pla
+    sta     (netdb_ctx),y
+    dey
+    pla
+    sta     (netdb_ctx),y
+
+    ; RES = name
+    pla
+    sta     RES + 1
+    pla
+    sta     RES
+
+    ; Result : IP 0.0.0.0, no DNS, empty name
+    lda     #$00
+    ldy     #NETDB_RESULT_SIZE - 1
+
+clear_result:
+    sta     (netdb_ctx),y
+    dey
+    bpl     clear_result
+
+    ; Header of the query
+    ldx     #$00
+    ldy     #CTX_QUERY
+
+copy_header:
+    lda     dns_header,x
+    sta     (netdb_ctx),y
+    iny
+    inx
+    cpx     #DNS_HEADER_LENGTH
+    bne     copy_header
+
+    ; New ID for each query (VIA timers)
+    ldy     #CTX_QUERY
+    lda     VIA_T1CL
+    sta     (netdb_ctx),y
+    iny
+    lda     VIA_T2CL
+    sta     (netdb_ctx),y
+
+    ; Build QNAME after the header : "www.oric.org" -> 3,"www",4,"oric",3,"org",0
+    clc
+    lda     netdb_ctx
+    adc     #CTX_QUERY + DNS_HEADER_LENGTH
+    sta     RESB
+    lda     netdb_ctx + 1
+    adc     #$00
     sta     RESB + 1
 
-    ; Header + first length byte + end of QNAME, QTYPE, QCLASS
+    ; Length of the query (TR4/TR5) : header + first length byte + end of QNAME, QTYPE, QCLASS
     lda     #DNS_HEADER_LENGTH + 1 + 5
-    sta     query_length
-
+    sta     TR4
     lda     #$00
-    sta     query_length + 1
+    sta     TR5
 
 restart_parse:
     ldy     #$00
@@ -107,13 +250,13 @@ parse_host:
     beq     inc_res
     iny
     sta     (RESB),y
-    inc     query_length ; Inc for char
+    inc     TR4 ; Inc for char
     jmp     parse_host
 
 inc_res:
     ; Empty label ("..", ".oric.org") is not allowed
     cpy     #$00
-    beq     name_error
+    beq     name_error_free
 
     tya     ; Store length of the label
     ldy     #$00
@@ -142,13 +285,17 @@ do_not_inc:
 do_not_inc_RESB:
     sta     RESB
 
-    inc     query_length ; Inc for length value
+    inc     TR4 ; Inc for length value
     jmp     restart_parse
+
+name_error_free:
+    ldx     #NETDB_NO_RECOVERY
+    jmp     free_context_and_return_error
 
 out_first:
     ; Empty last label ("oric.org.") is not allowed
     cpy     #$00
-    beq     name_error
+    beq     name_error_free
 
     ; Store the length of the last label
     tya
@@ -175,38 +322,51 @@ out_first:
     lda     #DNS_CLASS_IN
     sta     (RESB),y
 
-    ; New ID for each query
-    inc     header2 + 1
+    ; Store the length of the query
+    ldy     #CTX_QUERY_LENGTH
+    lda     TR4
+    sta     (netdb_ctx),y
+    iny
+    lda     TR5
+    sta     (netdb_ctx),y
 
-    ; Allocate the receive buffer before opening the socket
-    malloc  #DNS_BUFFER_SIZE, buffer_ptr
-    cpy     #$00
-    bne     create_socket
-    cmp     #$00
-    bne     create_socket
-
-    ldx     #NETDB_NO_MEMORY
-    lda     #$00
-    rts
-
-create_socket:
-    ; Choose the DNS server (dns1, kernel or 8.8.8.8) into netdb_dns_used
+    ; Choose the DNS server (dns1, kernel or 8.8.8.8) into the context
     jsr     dns_select_server
 
     ; UDP socket. A = socket id, or INVALID_SOCKET (network not started, no free socket)
     SOCKET  #AF_INET, #SOCK_DGRAM, #$00
-    sta     current_socket
+    ldy     #CTX_SOCKET
+    sta     (netdb_ctx),y
     cmp     #INVALID_SOCKET
     bne     connect_socket
 
-    ; The socket is not opened, only free the buffer
+    ; The socket is not opened, only free the context
     ldx     #ENETDOWN
-    jmp     free_buffer_and_return_error
+    jmp     free_context_and_return_error
 
 connect_socket:
     ; UDP : connect only sets the destination IP and port (the kernel sets the source port)
-    ; dns_server_ptr = ptr to the 4 bytes of the IP (netdb_dns_used), dns_port = port (high byte first)
-    CONNECT current_socket, dns_server_ptr, dns_port
+    ; Same registers as the CONNECT macro (socket.mac) : TR0 = socket, RESB = port (high byte
+    ; first), Y/X = ptr to the 4 bytes of the IP
+    ldy     #CTX_SOCKET
+    lda     (netdb_ctx),y
+    sta     TR0
+
+    lda     #>DNS_PORT
+    sta     RESB
+    lda     #<DNS_PORT
+    sta     RESB + 1
+
+    clc
+    lda     netdb_ctx
+    adc     #CTX_DNS
+    tay
+    lda     netdb_ctx + 1
+    adc     #$00
+    tax
+
+    lda     #KERNEL_CONNECT_NETWORK
+    BRK_TELEMON KERNEL_NETWORK_ROUTINES_NUMBER
     cmp     #$00
     beq     send_query
 
@@ -214,8 +374,28 @@ connect_socket:
     jmp     close_socket_and_return_error
 
 send_query:
-    ; query_ptr = ptr to the query (header2 + query2). A = 0 if the query is sent
-    SEND    current_socket, query_ptr, query_length
+    ; Same registers as the SEND macro : TR0 = socket, RES = ptr to the query, Y/X = length
+    ldy     #CTX_SOCKET
+    lda     (netdb_ctx),y
+    sta     TR0
+
+    clc
+    lda     netdb_ctx
+    adc     #CTX_QUERY
+    sta     RES
+    lda     netdb_ctx + 1
+    adc     #$00
+    sta     RES + 1
+
+    ldy     #CTX_QUERY_LENGTH + 1
+    lda     (netdb_ctx),y
+    tax
+    dey
+    lda     (netdb_ctx),y
+    tay
+
+    lda     #KERNEL_SEND_NETWORK
+    BRK_TELEMON KERNEL_NETWORK_ROUTINES_NUMBER
     cmp     #$00
     beq     receive_answer
 
@@ -223,14 +403,28 @@ send_query:
     jmp     close_socket_and_return_error
 
 receive_answer:
+    ; Same registers as the RECV macro : TR0 = socket, Y/X = ptr to the buffer
     ; Max length to receive : the kernel (krecv) reads it in TR3/TR4, RECV does not set it
+    ldy     #CTX_SOCKET
+    lda     (netdb_ctx),y
+    sta     TR0
+
     lda     #<DNS_BUFFER_SIZE
     sta     TR3
     lda     #>DNS_BUFFER_SIZE
     sta     TR4
 
+    clc
+    lda     netdb_ctx
+    adc     #<CTX_BUFFER
+    tay
+    lda     netdb_ctx + 1
+    adc     #>CTX_BUFFER
+    tax
+
     ; A = EOK if something had been received, Y = low length, X = high length
-    RECV    current_socket, buffer_ptr
+    lda     #KERNEL_RECV_NETWORK
+    BRK_TELEMON KERNEL_NETWORK_ROUTINES_NUMBER
     cmp     #RECV_OK
     beq     store_length
 
@@ -238,22 +432,35 @@ receive_answer:
     jmp     close_socket_and_return_error
 
 store_length:
-    sty     length_received
-    stx     length_received + 1
+    tya
+    pha
+    txa
+    ldy     #CTX_RECV_LENGTH + 1
+    sta     (netdb_ctx),y
+    dey
+    pla
+    sta     (netdb_ctx),y
 
-    CLOSE_SOCKET current_socket
+    jsr     close_socket
 
-    ; Never parse more than the buffer
-    lda     length_received
+    ; TR4/TR5 = length received, never more than the buffer
+    ldy     #CTX_RECV_LENGTH
+    lda     (netdb_ctx),y
+    sta     TR4
+    iny
+    lda     (netdb_ctx),y
+    sta     TR5
+
+    lda     TR4
     cmp     #<(DNS_BUFFER_SIZE + 1)
-    lda     length_received + 1
+    lda     TR5
     sbc     #>(DNS_BUFFER_SIZE + 1)
     bcc     parse_answer
 
     lda     #<DNS_BUFFER_SIZE
-    sta     length_received
+    sta     TR4
     lda     #>DNS_BUFFER_SIZE
-    sta     length_received + 1
+    sta     TR5
 
 ; **********************************************************************
 ; Read the answer from the dns server
@@ -270,15 +477,20 @@ store_length:
 
 parse_answer:
     ; dns_ptr = buffer, dns_end = buffer + length
-    lda     buffer_ptr
-    sta     dns_ptr
     clc
-    adc     length_received
-    sta     dns_end
-
-    lda     buffer_ptr + 1
+    lda     netdb_ctx
+    adc     #<CTX_BUFFER
+    sta     dns_ptr
+    lda     netdb_ctx + 1
+    adc     #>CTX_BUFFER
     sta     dns_ptr + 1
-    adc     length_received + 1
+
+    clc
+    lda     dns_ptr
+    adc     TR4
+    sta     dns_end
+    lda     dns_ptr + 1
+    adc     TR5
     sta     dns_end + 1
 
     lda     #DNS_HEADER_LENGTH
@@ -287,14 +499,16 @@ parse_answer:
     jcc     malformed
 
     ; Same ID as the query ?
+    ldy     #CTX_QUERY
+    lda     (netdb_ctx),y
     ldy     #$00
-    lda     (dns_ptr),y
-    cmp     header2
+    cmp     (dns_ptr),y
     jne     malformed
 
-    iny
-    lda     (dns_ptr),y
-    cmp     header2 + 1
+    ldy     #CTX_QUERY + 1
+    lda     (netdb_ctx),y
+    ldy     #$01
+    cmp     (dns_ptr),y
     jne     malformed
 
     ; QR bit must be set (answer)
@@ -319,7 +533,7 @@ parse_answer:
     ldx     #NETDB_NO_RECOVERY
 
 return_dns_error:
-    jmp     free_buffer_and_return_error
+    jmp     free_context_and_return_error
 
 rcode_ok:
     ; QDCOUNT (big endian)
@@ -428,13 +642,22 @@ read_answers:
     jsr     dns_check_avail
     jcc     malformed
 
-    ldy     #10
+    ; IP (RDATA, offset 10) into the context
     ldx     #$00
 
 copy_ip:
+    txa
+    clc
+    adc     #10
+    tay
     lda     (dns_ptr),y
-    sta     netdb_h_addr,x
-    iny
+    pha
+    txa
+    clc
+    adc     #CTX_ADDR
+    tay
+    pla
+    sta     (netdb_ctx),y
     inx
     cpx     #$04
     bne     copy_ip
@@ -446,16 +669,28 @@ copy_ip:
     sta     name_ptr + 1
     jsr     dns_read_name
 
-    mfree   (buffer_ptr)
+    jsr     copy_result
 
-    lda     netdb_h_addr + 2
-    sta     TR0
-    lda     netdb_h_addr + 3
-    sta     TR1
+    ; Keep the IP on the stack : the context is freed
+    ldy     #CTX_ADDR
 
-    ldx     netdb_h_addr + 2
-    ldy     netdb_h_addr + 1
-    lda     netdb_h_addr
+push_ip:
+    lda     (netdb_ctx),y
+    pha
+    iny
+    cpy     #CTX_ADDR + 4
+    bne     push_ip
+
+    mfree   (netdb_ctx)
+
+    pla
+    sta     TR1 ; Fourth byte
+    pla
+    sta     TR0 ; Third byte
+    pla
+    tay         ; Second byte
+    ldx     TR0
+    pla         ; First byte
     rts
 
 next_answer:
@@ -484,24 +719,61 @@ dec_ancount_low:
 
 no_data:
     ldx     #NETDB_NO_DATA
-    jmp     free_buffer_and_return_error
+    jmp     free_context_and_return_error
 
 malformed:
     ldx     #NETDB_NO_RECOVERY
-    jmp     free_buffer_and_return_error
+    jmp     free_context_and_return_error
 
 close_socket_and_return_error:
     ; X = error code
-    stx     error_code
-    CLOSE_SOCKET current_socket
-    ldx     error_code
+    txa
+    pha
+    jsr     close_socket
+    pla
+    tax
 
-free_buffer_and_return_error:
-    ; X = error code
-    stx     error_code
-    mfree   (buffer_ptr)
-    ldx     error_code
+free_context_and_return_error:
+    ; X = error code. The result gets the DNS server used, IP 0.0.0.0 and an empty name
+    txa
+    pha
+    jsr     copy_result
+    mfree   (netdb_ctx)
+    pla
+    tax
     lda     #$00
+    rts
+
+close_socket:
+    ; Same registers as the CLOSE_SOCKET macro : X = socket
+    ldy     #CTX_SOCKET
+    lda     (netdb_ctx),y
+    tax
+    lda     #KERNEL_SOCKET_CLOSE_NETWORK
+    BRK_TELEMON KERNEL_NETWORK_ROUTINES_NUMBER
+    rts
+
+copy_result:
+    ; Copy the first NETDB_RESULT_SIZE bytes of the context into the result buffer
+    ldy     #CTX_RESULT_PTR
+    lda     (netdb_ctx),y
+    sta     RES
+    iny
+    lda     (netdb_ctx),y
+    sta     RES + 1
+
+    ora     RES ; NULL : the caller only wants the IP (registers)
+    beq     @out
+
+    ldy     #NETDB_RESULT_SIZE - 1
+
+@loop:
+    lda     (netdb_ctx),y
+    sta     (RES),y
+    dey
+    bpl     @loop
+
+@out:
     rts
 .endproc
 
@@ -563,14 +835,24 @@ fail:
 .endproc
 
 .proc dns_read_name
-    ;;@brief Decode the name at name_ptr into netdb_h_name ("www.oric.org", null terminated), following the compression pointers.
+    ;;@brief Decode the name at name_ptr into the context ("www.oric.org", null terminated), following the compression pointers.
     ;;@inputMEM_TR2 Ptr (2 bytes, TR2 and TR3) to the encoded name in the packet
-    ;;@note A name longer than 63 chars is truncated. A malformed name stops the decoding (netdb_h_name keeps what has been decoded).
+    ;;@modifyMEM_TR0 Length of the current label
+    ;;@modifyMEM_TR1 High bits of a compression pointer
+    ;;@modifyMEM_TR6 Length of the name
+    ;;@modifyMEM_TR7 Number of compression pointers followed
+    ;;@note A name longer than 63 chars is truncated. A malformed name stops the decoding (the name keeps what has been decoded).
+
+    label_length := TR0
+    offset_high  := TR1
+    name_length  := TR6
+    name_jumps   := TR7
 
     lda     #$00
     sta     name_length
     sta     name_jumps
-    sta     netdb_h_name
+    ldy     #CTX_NAME
+    sta     (netdb_ctx),y
 
 loop:
     jsr     name_check_end
@@ -628,14 +910,22 @@ pointer:
     jsr     name_check_end
     bcc     done
 
-    ; name_ptr = buffer + offset (14 bits)
+    ; name_ptr = buffer + offset (14 bits), buffer = netdb_ctx + CTX_BUFFER
     ldy     #$00
     lda     (name_ptr),y
     clc
-    adc     buffer_ptr
+    adc     netdb_ctx
     sta     name_ptr
     lda     offset_high
-    adc     buffer_ptr + 1
+    adc     netdb_ctx + 1
+    sta     name_ptr + 1
+
+    clc
+    lda     name_ptr
+    adc     #<CTX_BUFFER
+    sta     name_ptr
+    lda     name_ptr + 1
+    adc     #>CTX_BUFFER
     sta     name_ptr + 1
     jmp     loop
 
@@ -651,16 +941,22 @@ inc_name_ptr:
     rts
 
 add_char:
-    ; Add A to netdb_h_name (if there is room) and keep it null terminated
+    ; Add A to the name (if there is room) and keep it null terminated
     ldx     name_length
     cpx     #NETDB_H_NAME_SIZE - 1
     bcs     @full
 
-    sta     netdb_h_name,x
-    inx
-    stx     name_length
+    pha
+    txa
+    clc
+    adc     #CTX_NAME
+    tay
+    pla
+    sta     (netdb_ctx),y
+    iny
     lda     #$00
-    sta     netdb_h_name,x
+    sta     (netdb_ctx),y
+    inc     name_length
 
 @full:
     rts
@@ -679,25 +975,17 @@ name_check_end:
 @end:
     clc
     rts
-
-name_length:
-    .res 1
-
-name_jumps:
-    .res 1
-
-label_length:
-    .res 1
-
-offset_high:
-    .res 1
 .endproc
 
 .proc dns_check_avail
     ;;@brief Check that AX bytes are available from dns_ptr in the packet.
     ;;@inputA Low byte of the number of bytes
     ;;@inputX High byte of the number of bytes
+    ;;@modifyMEM_TR4
+    ;;@modifyMEM_TR5
     ;;@returnsC 1 if dns_ptr + AX <= dns_end, else 0
+
+    check_avail_tmp := TR4
 
     clc
     adc     dns_ptr
@@ -734,14 +1022,22 @@ not_available:
 .endproc
 
 .proc dns_select_server
-    ;;@brief Copy into netdb_dns_used the DNS server to use : dns1 if it's not 0.0.0.0, else the DNS 1 (or DNS 2) of the kernel (DHCP), else dns_default (8.8.8.8).
-    ;;@modifyMEM_RES Ptr to the buffer returned by the kernel
+    ;;@brief Copy into the context (CTX_DNS) the DNS server to use : dns1 if it's not 0.0.0.0, else the DNS 1 (or DNS 2) of the kernel (DHCP), else dns_default (8.8.8.8).
+    ;;@modifyMEM_RES Ptr to the IP to copy
+    ;;@modifyMEM_TR2 Ptr to the buffer returned by the kernel (TR2 and TR3)
+    ;;@modifyMEM_TR5
     ;;@modifyMEM_TR6 (XMALLOC in the kernel)
     ;;@modifyMEM_TR7 (XMALLOC in the kernel)
 
+    network_info_ptr := TR2
+    ip_or            := TR5
+
     ; dns1 set by the program ?
-    ldx     #$00
-    jsr     copy_ip_from_dns1
+    lda     #<dns1
+    sta     RES
+    lda     #>dns1
+    sta     RES + 1
+    jsr     copy_ip
     bne     done
 
     ; Ask the kernel. X = $FF before the call : a kernel without KERNEL_GET_NETWORK_INFO
@@ -755,18 +1051,29 @@ not_available:
     ; A/Y = buffer, NULL is not expected with X = OK, but don't read it
     sta     network_info_ptr
     sty     network_info_ptr + 1
-    sta     RES
-    sty     RES + 1
-    ora     RES + 1
+    ora     network_info_ptr + 1
     beq     use_default
 
-    ldy     #NETWORK_INFO_DNS1
-    jsr     copy_ip_from_network_info
+    ; DNS 1
+    clc
+    lda     network_info_ptr
+    adc     #NETWORK_INFO_DNS1
+    sta     RES
+    lda     network_info_ptr + 1
+    adc     #$00
+    sta     RES + 1
+    jsr     copy_ip
     bne     free_network_info
 
     ; DNS 1 is 0.0.0.0 : try DNS 2
-    ldy     #NETWORK_INFO_DNS2
-    jsr     copy_ip_from_network_info
+    clc
+    lda     network_info_ptr
+    adc     #NETWORK_INFO_DNS2
+    sta     RES
+    lda     network_info_ptr + 1
+    adc     #$00
+    sta     RES + 1
+    jsr     copy_ip
 
 free_network_info:
     ; Keep Z (Z = 1 : no DNS from the kernel) : mfree modifies the flags
@@ -776,141 +1083,78 @@ free_network_info:
     bne     done
 
 use_default:
-    ldx     #$00
-
-@copy:
-    lda     dns_default,x
-    sta     netdb_dns_used,x
-    inx
-    cpx     #$04
-    bne     @copy
+    lda     #<dns_default
+    sta     RES
+    lda     #>dns_default
+    sta     RES + 1
+    jsr     copy_ip
 
 done:
     rts
 
-copy_ip_from_dns1:
-    ; netdb_dns_used = dns1. Returns Z = 1 if the IP is 0.0.0.0
-    lda     #$00
-    sta     ip_or
-
-@loop:
-    lda     dns1,x
-    sta     netdb_dns_used,x
-    ora     ip_or
-    sta     ip_or
-    inx
-    cpx     #$04
-    bne     @loop
-
-    lda     ip_or
-    rts
-
-copy_ip_from_network_info:
-    ; netdb_dns_used = 4 bytes at (RES),y. Returns Z = 1 if the IP is 0.0.0.0
+copy_ip:
+    ; Context (CTX_DNS) = 4 bytes at (RES). Returns Z = 1 if the IP is 0.0.0.0
     lda     #$00
     sta     ip_or
     ldx     #$00
 
 @loop:
+    txa
+    tay
     lda     (RES),y
-    sta     netdb_dns_used,x
+    pha
     ora     ip_or
     sta     ip_or
-    iny
+    txa
+    clc
+    adc     #CTX_DNS
+    tay
+    pla
+    sta     (netdb_ctx),y
     inx
     cpx     #$04
     bne     @loop
 
     lda     ip_or
     rts
-
-ip_or:
-    .res 1
-
-network_info_ptr:
-    .res 2
 .endproc
+
+; Read only data (can be in a ROM)
 
 dns1:
     ; IP of the DNS server set by the program (exported : network order).
-    ; 0.0.0.0 : use the DNS of the kernel (DHCP)
+    ; 0.0.0.0 : use the DNS of the kernel (DHCP). Can't be changed from a ROM.
     .byte 0, 0, 0, 0
 
 dns_default:
     ; DNS server used when dns1 is 0.0.0.0 and the kernel gives no DNS
     .byte 8, 8, 8, 8
 
-netdb_dns_used:
-    ; DNS server used by the last query (network order)
-    .res 4
-
-dns_server_ptr:
-    .addr netdb_dns_used
-
-dns_port:
-    .byte >DNS_PORT, <DNS_PORT ; Network order : high byte first
-
-query_ptr:
-    .addr header2
-
-current_socket:
-    .res 1
-
-error_code:
-    .res 1
-
-buffer_ptr:
-    .res 2
-
-query_length:
-    .res 2
-
-length_received:
-    .res 2
-
-qdcount:
-    .res 2
-
-ancount:
-    .res 2
-
-rdlength:
-    .res 2
-
-record_name:
-    .res 2
-
-check_avail_tmp:
-    .res 2
-
-netdb_h_addr:
-    ; IPv4 address found (network order)
-    .res 4
-
-netdb_h_name:
-    ; Name of the A record found (null terminated)
-    .res NETDB_H_NAME_SIZE
-
-header2:
-    .byte $01,$20  ;- ID
+dns_header:
+    .byte $00,$00  ;- ID (set for each query with the VIA timers)
     .byte $01,$00  ;- Query parameters (recursion desired)
     .byte $00,$01  ;- Number of questions
     .byte $00,$00  ;- Number of answers
     .byte $00,$00  ;- Number of authority records
     .byte $00,$00  ;- Number of additional records
 
-query2:
-    ; QNAME, QTYPE, QCLASS are built here by gethostbyname
-    .byte $03
-    .byte "XXX"
-    .byte $04
-    .byte "oric"
-    .byte $03
-    .byte "org"
-    .byte $00     ;- zero byte to end the QNAME
-    .byte $00,$01 ;- QTYPE
-    .byte $00,$01 ;- QCLASS
-    .res 30
+; Static result of gethostbyname (written only by gethostbyname, not by gethostbyname_r).
+; Same layout as the result buffer of gethostbyname_r (netdb.inc) : don't change the order.
+
+netdb_h_addr:
+    ; IPv4 address found (network order)
+    .res 4
+
+netdb_dns_used:
+    ; DNS server used by the last query (network order)
+    .res 4
+
+netdb_h_name:
+    ; Name of the A record found (null terminated)
+    .res NETDB_H_NAME_SIZE
+
+.assert netdb_dns_used - netdb_h_addr = NETDB_RESULT_DNS, error, "netdb : netdb_dns_used must follow netdb_h_addr"
+.assert netdb_h_name - netdb_h_addr = NETDB_RESULT_NAME, error, "netdb : netdb_h_name must follow netdb_dns_used"
 
 ; Answer with compression (dig www.yahoo.fr) : 3 answers, CNAME, CNAME, A
 ;         0x0000:  4500 00d9 31af 0000 4011 c41f c0a8 014d  E...1...@......M
@@ -924,4 +1168,4 @@ query2:
 ;         0x0080:  0004 d452 6496 c048 0002 0001 0002 a2a4  ...Rd..H........
 ; DNS packet starts at 0x001c (ID 0120). "c0 0c" = www.yahoo.fr, "c0 2a" = rc.yahoo.com,
 ; "c0 44" = src.g03.yahoodns.net, A = 212.82.100.150
-; The A record name is "c0 44" : netdb_h_name = "src.g03.yahoodns.net"
+; The A record name is "c0 44" : the name of the result = "src.g03.yahoodns.net"
